@@ -74,6 +74,74 @@
     }
 
     // ---------------------------------------------------------------------------
+    // COLOURS — visual palette for all rendering
+    // ---------------------------------------------------------------------------
+    const COLOURS = {
+      // Background
+      SKY:              '#87CEEB',
+      TEXTURE_STROKE:   'rgba(100, 149, 237, 0.15)',
+
+      // Ghost
+      GHOST_BODY:       '#FFFFFF',
+      GHOST_SHADOW:     'rgba(0, 0, 0, 0.10)',
+      GHOST_EYE:        '#1a1a2e',
+      GHOST_EYE_SHINE:  '#FFFFFF',
+
+      // Pipes
+      PIPE_BODY:        '#4CAF50',
+      PIPE_HIGHLIGHT:   '#66BB6A',
+      PIPE_SHADOW:      '#388E3C',
+      PIPE_CAP_TOP:     '#43A047',
+
+      // UI
+      SCORE_BAR_BG:     '#1a1a2e',
+      SCORE_BAR_BORDER: '#2d2d5e',
+      SCORE_TEXT:       '#FFFFFF',
+      OVERLAY_BG:       'rgba(0, 0, 0, 0.45)',
+      OVERLAY_TEXT:     '#FFFFFF',
+      OVERLAY_SUBTEXT:  '#cccccc',
+
+      // Clouds
+      CLOUD_FILL:       '#FFFFFF',
+    };
+
+    // ---------------------------------------------------------------------------
+    // Sketch texture — generated once at startup, reused as a CanvasPattern
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Generate a sketchy texture on an offscreen canvas and return it as a
+     * repeating CanvasPattern. Must be called after the main canvas ctx exists.
+     */
+    function createSketchTexture(mainCtx) {
+      const oc   = new OffscreenCanvas(CONFIG.REFERENCE_WIDTH, CONFIG.REFERENCE_HEIGHT);
+      const octx = oc.getContext('2d');
+
+      octx.strokeStyle = COLOURS.TEXTURE_STROKE;
+      octx.lineWidth   = 1.5;
+      octx.lineCap     = 'round';
+
+      const strokeCount = 400;
+      for (let i = 0; i < strokeCount; i++) {
+        const sx  = Math.random() * CONFIG.REFERENCE_WIDTH;
+        const sy  = Math.random() * CONFIG.REFERENCE_HEIGHT;
+        const len = 8 + Math.random() * 18;        // 8–26px strokes
+        const ang = (Math.random() - 0.5) * 0.6;   // ±~34° rotation
+
+        octx.save();
+        octx.translate(sx, sy);
+        octx.rotate(ang);
+        octx.beginPath();
+        octx.moveTo(-len / 2, 0);
+        octx.lineTo( len / 2, 0);
+        octx.stroke();
+        octx.restore();
+      }
+
+      return mainCtx.createPattern(oc, 'repeat');
+    }
+
+    // ---------------------------------------------------------------------------
     // Physics — ghost movement
     // ---------------------------------------------------------------------------
 
@@ -177,6 +245,671 @@
         { x, y: gapBottom + CAP_HEIGHT, w: CONFIG.PIPE_WIDTH, h: canvasH - (gapBottom + CAP_HEIGHT) - scoreBarH },
       ];
     }
+
+    // ---------------------------------------------------------------------------
+    // Collision detection
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Axis-aligned bounding box overlap test.
+     */
+    function aabbOverlap(a, b) {
+      return a.x         < b.x + b.w &&
+             a.x + a.w   > b.x       &&
+             a.y         < b.y + b.h &&
+             a.y + a.h   > b.y;
+    }
+
+    /**
+     * Check whether the ghost has collided with any pipe or boundary.
+     */
+    function checkCollision(ghost, pipes, canvasH, scoreBarH) {
+      const ghostBox = { x: ghost.x, y: ghost.y, w: ghost.width, h: ghost.height };
+
+      // Top boundary
+      if (ghost.y < 0) return true;
+
+      // Bottom boundary (score bar top)
+      if (ghost.y + ghost.height >= canvasH - scoreBarH) return true;
+
+      // Pipe rectangles
+      for (const pipe of pipes) {
+        const rects = getPipeRects(pipe, canvasH, scoreBarH);
+        for (const rect of rects) {
+          if (aabbOverlap(ghostBox, rect)) return true;
+        }
+      }
+
+      return false;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Scoring
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Increment score for each pipe the ghost's horizontal centre has passed.
+     */
+    function updateScore(ghost, pipes, score) {
+      const ghostCentreX = ghost.x + ghost.width / 2;
+      let newScore = score;
+
+      const updatedPipes = pipes.map(pipe => {
+        if (!pipe.scored && ghostCentreX > pipe.x + CONFIG.PIPE_WIDTH) {
+          newScore++;
+          return { ...pipe, scored: true };
+        }
+        return pipe;
+      });
+
+      return { score: newScore, pipes: updatedPipes };
+    }
+
+    // ---------------------------------------------------------------------------
+    // High score persistence
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Read the high score from storage. Returns 0 for any invalid or missing value.
+     */
+    function readHighScore(storage) {
+      try {
+        const raw = storage.getItem(CONFIG.LS_KEY);
+        if (raw === null || raw === undefined) return 0;
+        const parsed = parseInt(raw, 10);
+        return isNaN(parsed) || parsed < 0 ? 0 : parsed;
+      } catch {
+        return 0;
+      }
+    }
+
+    /**
+     * Write the high score to storage. Silently ignores any errors.
+     */
+    function writeHighScore(storage, score) {
+      try {
+        storage.setItem(CONFIG.LS_KEY, String(score));
+      } catch {
+        // silently ignore
+      }
+    }
+
+    /**
+     * Update the high score if the current score exceeds it.
+     */
+    function updateHighScore(score, highScore, storage) {
+      if (score > highScore) {
+        writeHighScore(storage, score);
+        return score;
+      }
+      return highScore;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Cloud management
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Initialise a set of decorative background clouds.
+     */
+    function initClouds() {
+      const count = CONFIG.CLOUD_COUNT_MIN +
+        Math.floor(Math.random() * (CONFIG.CLOUD_COUNT_MAX - CONFIG.CLOUD_COUNT_MIN + 1));
+
+      return Array.from({ length: count }, () => ({
+        x:      Math.random() * CONFIG.REFERENCE_WIDTH,
+        y:      Math.random() * (CONFIG.REFERENCE_HEIGHT - CONFIG.SCORE_BAR_HEIGHT),
+        width:  40 + Math.random() * 80,
+        height: 20 + Math.random() * 30,
+        speed:  CONFIG.PIPE_SPEED * (0.05 + Math.random() * 0.15),
+        alpha:  0.3 + Math.random() * 0.4,
+      }));
+    }
+
+    /**
+     * Update cloud positions each tick. Wraps clouds that scroll off the left edge.
+     */
+    function updateClouds(clouds) {
+      return clouds.map(cloud => {
+        let x = cloud.x - cloud.speed;
+        let y = cloud.y;
+        if (x + cloud.width / 2 < 0) {
+          x = CONFIG.REFERENCE_WIDTH + cloud.width / 2;
+          y = Math.random() * (CONFIG.REFERENCE_HEIGHT - CONFIG.SCORE_BAR_HEIGHT);
+        }
+        return { ...cloud, x, y };
+      });
+    }
+
+    // ---------------------------------------------------------------------------
+    // Game state management and state machine
+    // ---------------------------------------------------------------------------
+
+    /** Bob speed: one full cycle every 90 ticks (1.5s at 60fps) */
+    const BOB_SPEED = (2 * Math.PI) / 90;
+
+    /** Bob amplitude in reference pixels (applied at render time only) */
+    const BOB_AMPLITUDE = 7;
+
+    /**
+     * Create the initial game state object.
+     */
+    function createInitialState(storage) {
+      const ghostSize = CONFIG.REFERENCE_HEIGHT * CONFIG.GHOST_SIZE_RATIO;
+      return {
+        mode: 'idle',
+        ghost: {
+          x: 100,
+          y: CONFIG.REFERENCE_HEIGHT / 2 - ghostSize / 2,
+          vy: 0,
+          width: ghostSize,
+          height: ghostSize,
+        },
+        pipes: [],
+        tickCount: 0,
+        score: 0,
+        highScore: readHighScore(storage),
+        clouds: initClouds(),
+        bobPhase: 0,
+        inputThisFrame: false,
+      };
+    }
+
+    /**
+     * Update the game state during IDLE mode.
+     */
+    function updateIdle(state) {
+      state.bobPhase += BOB_SPEED;
+      state.clouds = updateClouds(state.clouds);
+
+      const flap = state.inputThisFrame;
+      state.inputThisFrame = false;
+
+      if (flap) {
+        state.mode = 'playing';
+        const flapResult = applyFlap(state.ghost);
+        state.ghost = { ...state.ghost, vy: flapResult.vy };
+      }
+    }
+
+    /**
+     * Update the game state during PLAYING mode.
+     */
+    function updatePlaying(state, storage) {
+      // 1. Consume input
+      const flap = state.inputThisFrame;
+      state.inputThisFrame = false;
+
+      // 2. Apply flap (if input consumed)
+      if (flap) {
+        state.ghost = applyFlap(state.ghost);
+      }
+
+      // 3. Apply gravity
+      state.ghost = applyGravity(state.ghost);
+
+      // 4. Move ghost
+      state.ghost = moveGhost(state.ghost);
+
+      // 5. Clamp top
+      state.ghost = clampGhostTop(state.ghost);
+
+      // 6. Scroll pipes
+      state.pipes = scrollPipes(state.pipes);
+
+      // 7. Cull pipes
+      state.pipes = cullPipes(state.pipes);
+
+      // 8. Spawn pipe (if interval)
+      if (state.tickCount > 0 && state.tickCount % CONFIG.PIPE_INTERVAL === 0) {
+        state.pipes.push(spawnPipe(CONFIG.REFERENCE_WIDTH, CONFIG.REFERENCE_HEIGHT));
+      }
+
+      // 9. Update score
+      const scoreResult = updateScore(state.ghost, state.pipes, state.score);
+      state.score = scoreResult.score;
+      state.pipes = scoreResult.pipes;
+
+      // 10. Check collision → if true, transition to GAME_OVER
+      if (checkCollision(state.ghost, state.pipes, CONFIG.REFERENCE_HEIGHT, CONFIG.SCORE_BAR_HEIGHT)) {
+        state.mode = 'gameover';
+        state.highScore = updateHighScore(state.score, state.highScore, storage);
+      }
+
+      // 11. Increment tickCount
+      state.tickCount++;
+
+      // Update clouds
+      state.clouds = updateClouds(state.clouds);
+    }
+
+    /**
+     * Update the game state during GAME_OVER mode.
+     */
+    function updateGameOver(state) {
+      state.clouds = updateClouds(state.clouds);
+
+      const flap = state.inputThisFrame;
+      state.inputThisFrame = false;
+
+      if (flap) {
+        const ghostSize = CONFIG.REFERENCE_HEIGHT * CONFIG.GHOST_SIZE_RATIO;
+        state.mode = 'idle';
+        state.score = 0;
+        state.pipes = [];
+        state.tickCount = 0;
+        state.ghost = {
+          x: 100,
+          y: CONFIG.REFERENCE_HEIGHT / 2 - ghostSize / 2,
+          vy: 0,
+          width: ghostSize,
+          height: ghostSize,
+        };
+        state.bobPhase = 0;
+      }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Update dispatcher — routes to the correct state handler
+    // ---------------------------------------------------------------------------
+
+    function update(state) {
+      if (state.mode === 'idle')     { updateIdle(state);                return; }
+      if (state.mode === 'playing')  { updatePlaying(state, localStorage); return; }
+      if (state.mode === 'gameover') { updateGameOver(state);            return; }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Render — draw helper functions
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Draw a single cloud as a semi-transparent white rounded rectangle.
+     */
+    function drawCloud(ctx, cloud, scaleX, scaleY) {
+      const x = cloud.x * scaleX;
+      const y = cloud.y * scaleY;
+      const w = cloud.width * scaleX;
+      const h = cloud.height * scaleY;
+      const r = h * 0.45;
+
+      ctx.save();
+      ctx.globalAlpha = cloud.alpha;
+      ctx.fillStyle = COLOURS.CLOUD_FILL;
+
+      ctx.beginPath();
+      ctx.roundRect(x - w / 2, y - h / 2, w, h, r);
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    /**
+     * Draw all clouds.
+     */
+    function drawClouds(ctx, clouds, scaleX, scaleY) {
+      for (const cloud of clouds) {
+        drawCloud(ctx, cloud, scaleX, scaleY);
+      }
+    }
+
+    /**
+     * Draw a pipe body segment with highlight and shadow strips.
+     */
+    function drawPipeBody(ctx, rx, ry, rw, rh, scaleX, scaleY) {
+      const x = rx * scaleX;
+      const y = ry * scaleY;
+      const w = rw * scaleX;
+      const h = rh * scaleY;
+      const hl = w * 0.12;
+      const sh = w * 0.12;
+
+      // Main body
+      ctx.fillStyle = COLOURS.PIPE_BODY;
+      ctx.fillRect(x, y, w, h);
+
+      // Left highlight strip
+      ctx.fillStyle = COLOURS.PIPE_HIGHLIGHT;
+      ctx.fillRect(x, y, hl, h);
+
+      // Right shadow strip
+      ctx.fillStyle = COLOURS.PIPE_SHADOW;
+      ctx.fillRect(x + w - sh, y, sh, h);
+    }
+
+    /**
+     * Draw a pipe cap with highlight and shadow strips.
+     */
+    function drawPipeCap(ctx, rx, ry, rw, rh, scaleX, scaleY) {
+      const x = rx * scaleX;
+      const y = ry * scaleY;
+      const w = rw * scaleX;
+      const h = rh * scaleY;
+
+      // Cap face
+      ctx.fillStyle = COLOURS.PIPE_CAP_TOP;
+      ctx.fillRect(x, y, w, h);
+
+      // Highlight and shadow strips
+      const hl = w * 0.10;
+      const sh = w * 0.10;
+      ctx.fillStyle = COLOURS.PIPE_HIGHLIGHT;
+      ctx.fillRect(x, y, hl, h);
+      ctx.fillStyle = COLOURS.PIPE_SHADOW;
+      ctx.fillRect(x + w - sh, y, sh, h);
+    }
+
+    /**
+     * Draw a full pipe pair (top body, top cap, bottom cap, bottom body).
+     */
+    function drawPipe(ctx, pipe, canvasH, scaleX, scaleY) {
+      const { x, gapTop, gapBottom } = pipe;
+      const capH = 12;
+      const capX = x - CONFIG.CAP_OVERHANG;
+      const capW = CONFIG.PIPE_WIDTH + 2 * CONFIG.CAP_OVERHANG;
+      const scoreBarH = CONFIG.SCORE_BAR_HEIGHT;
+
+      // Top pipe body
+      drawPipeBody(ctx, x, 0, CONFIG.PIPE_WIDTH, gapTop - capH, scaleX, scaleY);
+      // Top pipe cap
+      drawPipeCap(ctx, capX, gapTop - capH, capW, capH, scaleX, scaleY);
+
+      // Bottom pipe cap
+      drawPipeCap(ctx, capX, gapBottom, capW, capH, scaleX, scaleY);
+      // Bottom pipe body
+      drawPipeBody(ctx, x, gapBottom + capH, CONFIG.PIPE_WIDTH,
+        canvasH - (gapBottom + capH) - scoreBarH, scaleX, scaleY);
+    }
+
+    /**
+     * Draw ghost eyes (two dark pupils with white shine dots).
+     */
+    function drawGhostEyes(ctx, x, y, w, h, scaleX, scaleY) {
+      const eyeR = w * 0.10;
+      const shineR = eyeR * 0.35;
+      const eyeY = y + h * 0.38;
+      const leftEyeX = x + w * 0.32;
+      const rightEyeX = x + w * 0.68;
+
+      [leftEyeX, rightEyeX].forEach(eyeX => {
+        // Pupil
+        ctx.fillStyle = COLOURS.GHOST_EYE;
+        ctx.beginPath();
+        ctx.arc(eyeX, eyeY, eyeR, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Shine
+        ctx.fillStyle = COLOURS.GHOST_EYE_SHINE;
+        ctx.beginPath();
+        ctx.arc(eyeX - eyeR * 0.3, eyeY - eyeR * 0.3, shineR, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    /**
+     * Draw the ghost body (semicircle top, straight sides, wavy bottom hem)
+     * with a subtle drop shadow, then draw eyes.
+     */
+    function drawGhost(ctx, ghost, scaleX, scaleY) {
+      const x = ghost.x * scaleX;
+      const y = ghost.y * scaleY;
+      const w = ghost.width * scaleX;
+      const h = ghost.height * scaleY;
+      const r = w / 2;
+
+      ctx.save();
+
+      // Subtle drop shadow
+      ctx.shadowColor = COLOURS.GHOST_SHADOW;
+      ctx.shadowBlur = 4 * scaleY;
+      ctx.shadowOffsetY = 2 * scaleY;
+
+      ctx.fillStyle = COLOURS.GHOST_BODY;
+      ctx.beginPath();
+
+      // Rounded top — semicircle
+      ctx.arc(x + r, y + r, r, Math.PI, 0, false);
+
+      // Right side — straight down to hem start
+      ctx.lineTo(x + w, y + h - h * 0.25);
+
+      // Wavy bottom hem — three bumps using quadratic curves
+      const bumpW = w / 3;
+      ctx.quadraticCurveTo(x + w - bumpW * 0.5, y + h + h * 0.1, x + w - bumpW, y + h - h * 0.15);
+      ctx.quadraticCurveTo(x + w - bumpW * 1.5, y + h + h * 0.1, x + w - bumpW * 2, y + h - h * 0.15);
+      ctx.quadraticCurveTo(x + w - bumpW * 2.5, y + h + h * 0.1, x, y + h - h * 0.25);
+
+      // Left side — straight back up to arc start
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.restore();
+
+      // Eyes (drawn after restore so shadow doesn't affect them)
+      drawGhostEyes(ctx, x, y, w, h, scaleX, scaleY);
+    }
+
+    /**
+     * Draw the ghost with velocity-based tilt (used in PLAYING state).
+     * Maps vy to rotation: FLAP_VEL → −25°, TERMINAL_VEL → +90°.
+     */
+    function drawGhostWithTilt(ctx, ghost, scaleX, scaleY) {
+      const cx = (ghost.x + ghost.width / 2) * scaleX;
+      const cy = (ghost.y + ghost.height / 2) * scaleY;
+
+      const maxUpAngle = -25 * (Math.PI / 180);
+      const maxDownAngle = 90 * (Math.PI / 180);
+      const t = (ghost.vy - CONFIG.FLAP_VEL) / (CONFIG.TERMINAL_VEL - CONFIG.FLAP_VEL);
+      const angle = maxUpAngle + t * (maxDownAngle - maxUpAngle);
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(Math.max(maxUpAngle, Math.min(maxDownAngle, angle)));
+      ctx.translate(-cx, -cy);
+      drawGhost(ctx, ghost, scaleX, scaleY);
+      ctx.restore();
+    }
+
+    /**
+     * Draw the score bar at the bottom of the canvas.
+     */
+    function drawScoreBar(ctx, score, highScore, canvas, scaleX, scaleY) {
+      const barH = CONFIG.SCORE_BAR_HEIGHT * scaleY;
+      const barY = canvas.height - barH;
+
+      // Background
+      ctx.fillStyle = COLOURS.SCORE_BAR_BG;
+      ctx.fillRect(0, barY, canvas.width, barH);
+
+      // Top border line
+      ctx.fillStyle = COLOURS.SCORE_BAR_BORDER;
+      ctx.fillRect(0, barY, canvas.width, 2);
+
+      // Score text
+      const fontSize = Math.max(14, Math.round(18 * scaleY));
+      ctx.font = `bold ${fontSize}px monospace`;
+      ctx.fillStyle = COLOURS.SCORE_TEXT;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(
+        `Score: ${score} | High: ${highScore}`,
+        canvas.width / 2,
+        barY + barH / 2
+      );
+    }
+
+    /**
+     * Draw a semi-transparent overlay with title and subtitle text.
+     */
+    function drawOverlay(ctx, canvas, titleText, subtitleText, scaleY) {
+      const midX = canvas.width / 2;
+      const midY = (canvas.height - CONFIG.SCORE_BAR_HEIGHT * scaleY) / 2;
+
+      // Dim background
+      ctx.fillStyle = COLOURS.OVERLAY_BG;
+      ctx.fillRect(0, 0, canvas.width, canvas.height - CONFIG.SCORE_BAR_HEIGHT * scaleY);
+
+      // Title
+      const titleSize = Math.max(24, Math.round(42 * scaleY));
+      ctx.font = `bold ${titleSize}px monospace`;
+      ctx.fillStyle = COLOURS.OVERLAY_TEXT;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(titleText, midX, midY - titleSize * 0.8);
+
+      // Subtitle
+      const subSize = Math.max(14, Math.round(20 * scaleY));
+      ctx.font = `${subSize}px monospace`;
+      ctx.fillStyle = COLOURS.OVERLAY_SUBTEXT;
+      ctx.fillText(subtitleText, midX, midY + subSize * 0.8);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Render — full render function with correct layer order
+    // ---------------------------------------------------------------------------
+
+    function render(state, canvas, ctx) {
+      // Layer 1: Sky fill (serves as frame clear — no ctx.clearRect needed)
+      ctx.fillStyle = COLOURS.SKY;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // Layer 2: Sketch texture overlay
+      if (sketchPattern) {
+        ctx.save();
+        ctx.globalAlpha = 0.6;
+        ctx.fillStyle = sketchPattern;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.restore();
+      }
+
+      // Layer 3: Clouds
+      drawClouds(ctx, state.clouds, scaleX, scaleY);
+
+      // Layer 4: Pipes
+      for (const pipe of state.pipes) {
+        drawPipe(ctx, pipe, CONFIG.REFERENCE_HEIGHT, scaleX, scaleY);
+      }
+
+      // Layer 5: Ghost
+      if (state.mode === 'idle') {
+        // Apply bob offset at render time only — never modify ghost.y in state
+        const renderY = state.ghost.y + BOB_AMPLITUDE * Math.sin(state.bobPhase);
+        drawGhost(ctx, { ...state.ghost, y: renderY }, scaleX, scaleY);
+      } else if (state.mode === 'playing') {
+        drawGhostWithTilt(ctx, state.ghost, scaleX, scaleY);
+      } else {
+        // GAME_OVER: plain ghost, no tilt, no bob
+        drawGhost(ctx, state.ghost, scaleX, scaleY);
+      }
+
+      // Layer 6: Score bar (always shown)
+      drawScoreBar(ctx, state.score, state.highScore, canvas, scaleX, scaleY);
+
+      // Layer 7: Overlay
+      if (state.mode === 'idle') {
+        drawOverlay(ctx, canvas, '', 'Click or press Space to start', scaleY);
+      } else if (state.mode === 'gameover') {
+        drawOverlay(ctx, canvas, 'Game Over', 'Click or press Space to restart', scaleY);
+      }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Canvas initialization and responsive resize logic
+    // ---------------------------------------------------------------------------
+
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+
+    let scaleX = 1;
+    let scaleY = 1;
+
+    /**
+     * Resize the canvas to fill the viewport (clamped to minimum dimensions)
+     * and recompute scale factors.
+     */
+    function resizeCanvas() {
+      canvas.width = Math.max(window.innerWidth, CONFIG.MIN_WIDTH);
+      canvas.height = Math.max(window.innerHeight, CONFIG.MIN_HEIGHT);
+      scaleX = canvas.width / CONFIG.REFERENCE_WIDTH;
+      scaleY = canvas.height / CONFIG.REFERENCE_HEIGHT;
+    }
+
+    // Initial sizing on load
+    resizeCanvas();
+
+    // Generate the sketch texture pattern (needs ctx to be ready)
+    const sketchPattern = createSketchTexture(ctx);
+
+    // Debounced resize handler (100ms)
+    let resizeTimer;
+    window.addEventListener('resize', () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(resizeCanvas, 100);
+    });
+
+    // ---------------------------------------------------------------------------
+    // Game state setup
+    // ---------------------------------------------------------------------------
+
+    const state = createInitialState(localStorage);
+
+    // ---------------------------------------------------------------------------
+    // Input event listeners (Task 11.2)
+    // Set inputThisFrame flag — never act directly on state
+    // ---------------------------------------------------------------------------
+
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space') {
+        e.preventDefault();
+        state.inputThisFrame = true;
+      }
+    });
+
+    canvas.addEventListener('click', () => {
+      state.inputThisFrame = true;
+    });
+
+    canvas.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      state.inputThisFrame = true;
+    });
+
+    // ---------------------------------------------------------------------------
+    // Fixed-timestep game loop with accumulator (Task 11.1)
+    // ---------------------------------------------------------------------------
+
+    let lastTime = 0;
+    let accumulator = 0;
+    const MAX_ACCUMULATED_MS = 5 * CONFIG.TICK_MS;
+
+    function loop(timestamp) {
+      const elapsed = timestamp - lastTime;
+      lastTime = timestamp;
+
+      accumulator += elapsed;
+
+      // Cap accumulator to prevent spiral of death
+      if (accumulator > MAX_ACCUMULATED_MS) {
+        accumulator = MAX_ACCUMULATED_MS;
+      }
+
+      // Run fixed-timestep physics ticks
+      while (accumulator >= CONFIG.TICK_MS) {
+        update(state);
+        accumulator -= CONFIG.TICK_MS;
+      }
+
+      // Render after all physics ticks
+      render(state, canvas, ctx);
+
+      requestAnimationFrame(loop);
+    }
+
+    // Start the loop: first frame sets lastTime, second frame starts the actual loop
+    requestAnimationFrame((t) => {
+      lastTime = t;
+      requestAnimationFrame(loop);
+    });
   </script>
 </body>
 </html>

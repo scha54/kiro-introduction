@@ -251,6 +251,22 @@ export function writeHighScore(storage, score) {
   }
 }
 
+/**
+ * Update the high score if the current score exceeds it.
+ * Writes to storage if a new high score is achieved.
+ * @param {number} score - current session score
+ * @param {number} highScore - current high score
+ * @param {{ setItem: (key: string, value: string) => void }} storage
+ * @returns {number} the new high score (either updated or unchanged)
+ */
+export function updateHighScore(score, highScore, storage) {
+  if (score > highScore) {
+    writeHighScore(storage, score);
+    return score;
+  }
+  return highScore;
+}
+
 // ---------------------------------------------------------------------------
 // Pipe spawn interval check (used inside updatePlaying):
 //
@@ -301,4 +317,151 @@ export function updateClouds(clouds) {
     }
     return { ...cloud, x, y };
   });
+}
+
+// ---------------------------------------------------------------------------
+// Game state management and state machine
+// ---------------------------------------------------------------------------
+
+/** Bob speed: one full cycle every 90 ticks (1.5s at 60fps) */
+export const BOB_SPEED = (2 * Math.PI) / 90;
+
+/**
+ * Create the initial game state object.
+ * @param {{ getItem: (key: string) => string | null }} storage - storage interface for reading high score
+ * @returns {object} initial game state
+ */
+export function createInitialState(storage) {
+  const ghostSize = CONFIG.REFERENCE_HEIGHT * CONFIG.GHOST_SIZE_RATIO;
+  return {
+    mode: 'idle',
+    ghost: {
+      x: 100,
+      y: CONFIG.REFERENCE_HEIGHT / 2 - ghostSize / 2,
+      vy: 0,
+      width: ghostSize,
+      height: ghostSize,
+    },
+    pipes: [],
+    tickCount: 0,
+    score: 0,
+    highScore: readHighScore(storage),
+    clouds: initClouds(),
+    bobPhase: 0,
+    inputThisFrame: false,
+  };
+}
+
+/**
+ * Update the game state during IDLE mode.
+ * Advances bob animation and clouds. On input, transitions to PLAYING.
+ * Mutates state directly for performance.
+ * @param {object} state - the game state object
+ */
+export function updateIdle(state) {
+  // Advance bob animation
+  state.bobPhase += BOB_SPEED;
+
+  // Update clouds (always scroll regardless of game state)
+  state.clouds = updateClouds(state.clouds);
+
+  // Consume input
+  const flap = state.inputThisFrame;
+  state.inputThisFrame = false;
+
+  // If input received, transition to PLAYING and apply flap
+  if (flap) {
+    state.mode = 'playing';
+    const flapResult = applyFlap(state.ghost);
+    state.ghost = { ...state.ghost, vy: flapResult.vy };
+  }
+}
+
+/**
+ * Update the game state during PLAYING mode.
+ * Applies full physics pipeline in the exact required order.
+ * Mutates state directly for performance.
+ * @param {object} state - the game state object
+ * @param {{ setItem: (key: string, value: string) => void }} storage - storage interface for writing high score
+ */
+export function updatePlaying(state, storage) {
+  // 1. Consume input
+  const flap = state.inputThisFrame;
+  state.inputThisFrame = false;
+
+  // 2. Apply flap (if input consumed)
+  if (flap) {
+    state.ghost = applyFlap(state.ghost);
+  }
+
+  // 3. Apply gravity
+  state.ghost = applyGravity(state.ghost);
+
+  // 4. Move ghost
+  state.ghost = moveGhost(state.ghost);
+
+  // 5. Clamp top
+  state.ghost = clampGhostTop(state.ghost);
+
+  // 6. Scroll pipes
+  state.pipes = scrollPipes(state.pipes);
+
+  // 7. Cull pipes
+  state.pipes = cullPipes(state.pipes);
+
+  // 8. Spawn pipe (if interval)
+  if (state.tickCount > 0 && state.tickCount % CONFIG.PIPE_INTERVAL === 0) {
+    state.pipes.push(spawnPipe(CONFIG.REFERENCE_WIDTH, CONFIG.REFERENCE_HEIGHT));
+  }
+
+  // 9. Update score
+  const scoreResult = updateScore(state.ghost, state.pipes, state.score);
+  state.score = scoreResult.score;
+  state.pipes = scoreResult.pipes;
+
+  // 10. Check collision → if true, transition to GAME_OVER
+  if (checkCollision(state.ghost, state.pipes, CONFIG.REFERENCE_HEIGHT, CONFIG.SCORE_BAR_HEIGHT)) {
+    state.mode = 'gameover';
+    // Update high score if needed
+    state.highScore = updateHighScore(state.score, state.highScore, storage);
+  }
+
+  // 11. Increment tickCount
+  state.tickCount++;
+
+  // Update clouds (always scroll)
+  state.clouds = updateClouds(state.clouds);
+}
+
+/**
+ * Update the game state during GAME_OVER mode.
+ * Clouds keep scrolling. On input, resets to IDLE.
+ * Mutates state directly for performance.
+ * @param {object} state - the game state object
+ */
+export function updateGameOver(state) {
+  // Update clouds (clouds keep scrolling)
+  state.clouds = updateClouds(state.clouds);
+
+  // Consume input
+  const flap = state.inputThisFrame;
+  state.inputThisFrame = false;
+
+  // If input received, reset to IDLE
+  if (flap) {
+    const ghostSize = CONFIG.REFERENCE_HEIGHT * CONFIG.GHOST_SIZE_RATIO;
+    state.mode = 'idle';
+    state.score = 0;
+    state.pipes = [];
+    state.tickCount = 0;
+    state.ghost = {
+      x: 100,
+      y: CONFIG.REFERENCE_HEIGHT / 2 - ghostSize / 2,
+      vy: 0,
+      width: ghostSize,
+      height: ghostSize,
+    };
+    state.bobPhase = 0;
+    // highScore is preserved across reset
+  }
 }
